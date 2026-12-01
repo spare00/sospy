@@ -460,6 +460,8 @@ def print_simple(meminfo, unit, verbose=False):
     show("HugePagesUsed", huge_used_kb)
     show("SwapTotal", swap_total)
     show("SwapUsed", swap_used)
+    show("CommitLimit", meminfo.get("CommitLimit", 0))
+    show("Committed_AS", meminfo.get("Committed_AS", 0))
     print("=" * 42)
     show("Unaccounted:", total - accounted, unit_label)
 
@@ -535,6 +537,8 @@ def print_detailed(meminfo, tmpfs_used, sysv_rss_kb, unit, verbose=False):
     swap_used = max(swap_total - swap_free, 0)
     show("SwapTotal", swap_total)
     show("SwapUsed", swap_used)
+    show("CommitLimit", meminfo.get("CommitLimit", 0))
+    show("Committed_AS", meminfo.get("Committed_AS", 0))
     print("=" * 42)
 
     total, accounted, unaccounted, fields = calculate_unaccounted(meminfo)
