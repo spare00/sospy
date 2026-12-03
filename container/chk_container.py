@@ -806,8 +806,9 @@ def report_resources(report, root, containers, width):
         report.line("  node CPUs               : %d" % cpus)
         report.line("  CPU limits committed    : %.1f cores (%.0f%% of node)" % (cpu_committed, pct))
         if pct > 100:
-            report.note(WARN, "CPU limits are overcommitted at %.0f%% of node capacity "
-                              "(normal for limits, watch for throttling)" % pct)
+            report.note(INFO, "CPU *limits* sum to %.0f%% of node capacity. This is normal and "
+                              "is not itself a problem - limits are not reservations. Only act "
+                              "on it if cpu.stat shows real throttling." % pct, record=False)
     else:
         report.line("  CPU limits committed    : %.1f cores" % cpu_committed)
     report.line("  containers w/o CPU limit: %d" % no_cpu_limit)
@@ -826,8 +827,20 @@ def report_resources(report, root, containers, width):
         report.line("  memory limits committed : %s" % human_bytes(mem_committed))
     report.line("  containers w/o mem limit: %d" % no_mem_limit)
     if no_mem_limit:
-        report.note(WARN, "%d running container(s) have no memory limit - they can drive the node "
-                          "into global OOM" % no_mem_limit)
+        # Only a real OOM risk if the node itself is short of memory. On a large node
+        # the opposite problem is more likely: containers that DO have tight limits sit
+        # in constant memcg reclaim while the node stays idle.
+        if mem_total and mem_committed > mem_total * 0.8:
+            report.note(WARN, "%d running container(s) have no memory limit, and committed "
+                              "limits already reach %.0f%% of node memory - global OOM is "
+                              "plausible" % (no_mem_limit, mem_committed / float(mem_total) * 100))
+        else:
+            report.note(INFO, "%d running container(s) have no memory limit (BestEffort/"
+                              "Burstable). With %s free on the node this is not an OOM risk "
+                              "today; note that tightly-limited containers, not these, are what "
+                              "drive per-cgroup reclaim."
+                        % (no_mem_limit, human_bytes((mem_total or 0) - mem_committed)),
+                        record=False)
 
     privileged = [c for c in running if c["privileged"]]
     if privileged:
