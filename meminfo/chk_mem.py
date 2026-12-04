@@ -8,6 +8,7 @@ from typing import List, Optional, Tuple
 
 DEFAULT_PAGE_SIZE_BYTES = 4096
 DEFAULT_TOP_N = 10
+UNIT_LABELS = {"K": "KiB", "M": "MiB", "G": "GiB"}
 
 
 def scale_value(kb, unit):
@@ -128,7 +129,7 @@ def print_buddyinfo(
     """
     Rich buddyinfo: per-order counts, chunk sizes, free totals, fragmentation hints.
     """
-    unit_label = {"K": "KiB", "M": "MiB", "G": "GiB"}[unit]
+    unit_label = UNIT_LABELS[unit]
     rows = parse_buddyinfo(buddy_path)
     if not rows:
         print(f"Warning: no buddyinfo data (missing or empty): {buddy_path}")
@@ -403,7 +404,7 @@ def calculate_unaccounted(meminfo):
 
 def print_simple(meminfo, unit, verbose=False):
     """Simplified version for a standalone /proc/meminfo file"""
-    unit_label = {"K": "KiB", "M": "MiB", "G": "GiB"}[unit]
+    unit_label = UNIT_LABELS[unit]
     def show(label, value, extra=None):
         line = f"{label:<30} {scale_value(value, unit):>10.2f}"
         if extra:
@@ -466,7 +467,7 @@ def print_simple(meminfo, unit, verbose=False):
     show("Unaccounted:", total - accounted, unit_label)
 
 def print_detailed(meminfo, tmpfs_used, sysv_rss_kb, unit, verbose=False):
-    unit_label = {"K": "KiB", "M": "MiB", "G": "GiB"}[unit]
+    unit_label = UNIT_LABELS[unit]
     def show(label, value, extra=None):
         line = f"{label:<30} {scale_value(value, unit):>10.2f}"
         if extra:
@@ -606,37 +607,38 @@ def parse_ps(path: str, top_n: int = DEFAULT_TOP_N) -> Optional[list]:
     return [header] + [line for _, line in procs[:top_n]]
 
 
-def print_top_procs(ps_path: str, top_n: int = DEFAULT_TOP_N):
+def format_rss_total(rss: int, unit: Optional[str]) -> str:
+    if unit:
+        return f"{scale_value(rss, unit):.2f} {UNIT_LABELS[unit]}"
+    return f"{rss} KiB ({scale_value(rss, 'G'):.2f} GiB)"
+
+
+def print_top_procs(ps_path: str, top_n: int = DEFAULT_TOP_N, unit: Optional[str] = None):
     rows = parse_ps(ps_path, top_n)
     if rows is None:
         print(f"Warning: ps file not found: {ps_path}")
         return
 
-    header_parts = rows[0].split()
-    try:
-        rss_col = header_parts.index("RSS")
-    except ValueError:
-        print("Warning: could not find RSS column in ps header")
-        return
+    rss_col = rows[0].split().index("RSS")
+    rss_values = [int(row.split()[rss_col]) for row in rows[1:]]
+    if unit:
+        label = f"RSS ({UNIT_LABELS[unit]})"
+        values = [label] + [f"{scale_value(rss, unit):.2f}" for rss in rss_values]
+        for i, (row, value) in enumerate(zip(rows, values)):
+            field = list(re.finditer(r"\S+", row))[rss_col]
+            start, end = field.span()
+            # Widen the RSS column equally on every line and keep the rest of ps intact.
+            width = end - start + len(label) - len("RSS")
+            rows[i] = f"{row[:start]}{value:>{width}}{row[end:]}"
 
-    total_rss = 0
-    for row in rows[1:]:
-        parts = row.split()
-        if len(parts) <= rss_col:
-            continue
-        try:
-            total_rss += int(parts[rss_col])
-        except ValueError:
-            continue
-
-    print(f"\nTop {top_n} processes by RSS:  Total={total_rss} KiB ({total_rss / 2**20:.2f} GiB)")
+    print(f"\nTop {top_n} processes by RSS:  Total={format_rss_total(sum(rss_values), unit)}")
     print("=" * 80)
     for row in rows:
         print(row, end="")
     print()
 
 
-def print_top_cmds(ps_path: str, top_n: int = DEFAULT_TOP_N):
+def print_top_cmds(ps_path: str, top_n: int = DEFAULT_TOP_N, unit: Optional[str] = None):
     """
     Aggregate RSS by the first token of COMMAND, skipping continuation lines
     where PID is '-'. Prints top N commands by total RSS plus a grand total.
@@ -681,16 +683,21 @@ def print_top_cmds(ps_path: str, top_n: int = DEFAULT_TOP_N):
 
     ranked = sorted(rss_by_cmd.items(), key=lambda x: x[1], reverse=True)
 
-    print(f"\nTop {top_n} commands by aggregated RSS:  Total={total_rss} KiB ({total_rss / 2**20:.2f} GiB)")
-    print(f"{'KiB':>10}  {'GiB':>8}   CNT  COMMAND")
+    print(f"\nTop {top_n} commands by aggregated RSS:  Total={format_rss_total(total_rss, unit)}")
+    rss_header = f"{UNIT_LABELS[unit]:>10}" if unit else f"{'KiB':>10}  {'GiB':>8}"
+    print(f"{rss_header}   CNT  COMMAND")
     print("=" * 80)
     for cmd, rss in ranked[:top_n]:
-        print(f"{rss:>10d} KiB ({rss / 2**20:>6.2f} GiB) {cnt_by_cmd[cmd]:>4} {cmd}")
+        rss_text = (
+            f"{scale_value(rss, unit):>10.2f}" if unit
+            else f"{rss:>10d} KiB ({scale_value(rss, 'G'):>6.2f} GiB)"
+        )
+        print(f"{rss_text} {cnt_by_cmd[cmd]:>4} {cmd}")
     print()
 
 
 
-def print_top_users(ps_path: str, top_n: int = DEFAULT_TOP_N):
+def print_top_users(ps_path: str, top_n: int = DEFAULT_TOP_N, unit: Optional[str] = None):
     """
     Aggregate RSS by USER, skipping continuation lines where PID is '-'.
     Prints top N users by total RSS plus a grand total.
@@ -735,11 +742,16 @@ def print_top_users(ps_path: str, top_n: int = DEFAULT_TOP_N):
 
     ranked = sorted(rss_by_user.items(), key=lambda x: x[1], reverse=True)
 
-    print(f"\nTop {top_n} users by aggregated RSS:  Total={total_rss} KiB ({total_rss / 2**20:.2f} GiB)")
-    print(f"{'KiB':>10}  {'GiB':>8}   CNT  USER")
+    print(f"\nTop {top_n} users by aggregated RSS:  Total={format_rss_total(total_rss, unit)}")
+    rss_header = f"{UNIT_LABELS[unit]:>10}" if unit else f"{'KiB':>10}  {'GiB':>8}"
+    print(f"{rss_header}   CNT  USER")
     print("=" * 80)
     for user, rss in ranked[:top_n]:
-        print(f"{rss:>10d} KiB ({rss / 2**20:>6.2f} GiB) {cnt_by_user[user]:>4} {user}")
+        rss_text = (
+            f"{scale_value(rss, unit):>10.2f}" if unit
+            else f"{rss:>10d} KiB ({scale_value(rss, 'G'):>6.2f} GiB)"
+        )
+        print(f"{rss_text} {cnt_by_user[user]:>4} {user}")
     print()
 
 
@@ -841,7 +853,7 @@ def main():
             ps_path = path
         else:
             ps_path = os.path.join(path, "ps")
-        print_top_procs(ps_path, top_n=args.top)
+        print_top_procs(ps_path, top_n=args.top, unit=args.unit)
 
     elif args.c:
         if isinstance(args.c, str):
@@ -851,7 +863,7 @@ def main():
             ps_path = path
         else:
             ps_path = os.path.join(path, "ps")
-        print_top_cmds(ps_path, top_n=args.top)
+        print_top_cmds(ps_path, top_n=args.top, unit=args.unit)
 
     elif args.u:
         if isinstance(args.u, str):
@@ -861,7 +873,7 @@ def main():
             ps_path = path
         else:
             ps_path = os.path.join(path, "ps")
-        print_top_users(ps_path, top_n=args.top)
+        print_top_users(ps_path, top_n=args.top, unit=args.unit)
 
     elif args.b:
         if isinstance(args.b, str):
