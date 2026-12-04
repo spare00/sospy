@@ -619,20 +619,36 @@ def print_top_procs(ps_path: str, top_n: int = DEFAULT_TOP_N, unit: Optional[str
         print(f"Warning: ps file not found: {ps_path}")
         return
 
-    rss_col = rows[0].split().index("RSS")
+    header = rows[0].split()
+    rss_col = header.index("RSS")
     rss_values = [int(row.split()[rss_col]) for row in rows[1:]]
     if unit:
-        label = f"RSS ({UNIT_LABELS[unit]})"
-        values = [label] + [f"{scale_value(rss, unit):.2f}" for rss in rss_values]
-        for i, (row, value) in enumerate(zip(rows, values)):
-            field = list(re.finditer(r"\S+", row))[rss_col]
-            start, end = field.span()
-            # Widen the RSS column equally on every line and keep the rest of ps intact.
-            width = end - start + len(label) - len("RSS")
-            rows[i] = f"{row[:start]}{value:>{width}}{row[end:]}"
+        # Limit splitting so the final command field keeps its arguments and spacing.
+        table = [header]
+        for row, rss in zip(rows[1:], rss_values):
+            fields = row.rstrip("\n").split(maxsplit=len(header) - 1)
+            fields[rss_col] = f"{scale_value(rss, unit):.2f}"
+            table.append(fields)
+
+        right_aligned = {
+            "PID", "PPID", "LWP", "NLWP", "PSR", "C", "PRI", "NI",
+            "%CPU", "%MEM", "VSZ", "RSS", "TIME",
+        }
+        alignments = [">" if name in right_aligned else "<" for name in header]
+        header[rss_col] = f"RSS ({UNIT_LABELS[unit]})"
+        widths = [len(field) for field in header]
+        for fields in table[1:]:
+            for col, field in enumerate(fields):
+                widths[col] = max(widths[col], len(field))
+        rows = [
+            "  ".join(
+                f"{field:{align}{width}}" for field, align, width in zip(fields, alignments, widths)
+            ).rstrip() + "\n"
+            for fields in table
+        ]
 
     print(f"\nTop {top_n} processes by RSS:  Total={format_rss_total(sum(rss_values), unit)}")
-    print("=" * 80)
+    print("=" * (len(rows[0].rstrip()) if unit else 80))
     for row in rows:
         print(row, end="")
     print()
