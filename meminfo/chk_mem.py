@@ -684,8 +684,11 @@ def print_top_cmds(ps_path: str, top_n: int = DEFAULT_TOP_N, unit: Optional[str]
     ranked = sorted(rss_by_cmd.items(), key=lambda x: x[1], reverse=True)
 
     print(f"\nTop {top_n} commands by aggregated RSS:  Total={format_rss_total(total_rss, unit)}")
-    rss_header = f"{UNIT_LABELS[unit]:>10}" if unit else f"{'KiB':>10}  {'GiB':>8}"
-    print(f"{rss_header}   CNT  COMMAND")
+    rss_header = (
+        f"{f'RSS ({UNIT_LABELS[unit]})':>10}" if unit
+        else f"{'RSS (KiB)':>10} {'RSS (GiB)':>16}"
+    )
+    print(f"{rss_header} {'CNT':>4} COMMAND")
     print("=" * 80)
     for cmd, rss in ranked[:top_n]:
         rss_text = (
@@ -743,8 +746,11 @@ def print_top_users(ps_path: str, top_n: int = DEFAULT_TOP_N, unit: Optional[str
     ranked = sorted(rss_by_user.items(), key=lambda x: x[1], reverse=True)
 
     print(f"\nTop {top_n} users by aggregated RSS:  Total={format_rss_total(total_rss, unit)}")
-    rss_header = f"{UNIT_LABELS[unit]:>10}" if unit else f"{'KiB':>10}  {'GiB':>8}"
-    print(f"{rss_header}   CNT  USER")
+    rss_header = (
+        f"{f'RSS ({UNIT_LABELS[unit]})':>10}" if unit
+        else f"{'RSS (KiB)':>10} {'RSS (GiB)':>16}"
+    )
+    print(f"{rss_header} {'CNT':>4} USER")
     print("=" * 80)
     for user, rss in ranked[:top_n]:
         rss_text = (
