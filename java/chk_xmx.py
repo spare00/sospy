@@ -141,36 +141,52 @@ def main():
         total_xmx_mb,
     ) = result
 
-    header = "{:<8} {:<7} {:<5} {:<5} {:<10} {:<10} {:<6} {:<10} {:<9} {:<9} {:<24} {:<24} {:<24}".format(
-        "USER",
-        "PID",
-        "%CPU",
-        "%MEM",
-        "VSZ",
-        "RSS",
-        "START",
-        "TIME",
-        "RSS_MB",
-        "VSZ_MB",
-        "COMMAND",
-        "Xms",
-        "Xmx",
+    use_color = (
+        sys.stdout.isatty()
+        and "NO_COLOR" not in os.environ
+        and os.environ.get("TERM") != "dumb"
     )
-    print(header)
+
+    def color(value, code):
+        return f"\033[{code}m{value}\033[0m" if use_color and code else value
+
+    columns = (
+        ("USER", 8, ""),
+        ("PID", 7, "1"),
+        ("%CPU", 5, ""),
+        ("%MEM", 5, ""),
+        ("VSZ", 10, ""),
+        ("RSS", 10, ""),
+        ("START", 6, ""),
+        ("TIME", 10, ""),
+        ("RSS_MB", 9, "36"),
+        ("VSZ_MB", 9, ""),
+        ("COMMAND", 24, ""),
+        ("Xms", 24, ""),
+        ("Xmx", 24, "32"),
+    )
+    header = " ".join(f"{label:<{width}}" for label, width, _ in columns)
+    print(color(header, "1;36"))
 
     for row in rows:
-        print("{:<8} {:<7} {:<5} {:<5} {:<10} {:<10} {:<6} {:<10} {:<9} {:<9} {:<24} {:<24} {:<24}".format(*row))
+        cells = []
+        for (label, width, code), value in zip(columns, row):
+            if label == "Xmx" and value == "-":
+                code = "1;33"
+            cells.append(color(f"{value:<{width}}", code))
+        print(" ".join(cells))
 
     print()
-    print(f"Java process count: {java_process_count}")
+    print(f"Java process count: {color(str(java_process_count), '1')}")
+    unset_code = "1;33" if java_without_xmx_count else "1"
     print(
-        f"Java processes without -Xmx: {java_without_xmx_count} "
+        f"Java processes without -Xmx: {color(str(java_without_xmx_count), unset_code)} "
         "(heap max unset; not included in the Xmx total below)"
     )
-    print(f"Total Java resident memory in use (RSS): {total_rss_mb:.1f} MB")
-    print(f"Total Java virtual memory size (VSZ): {total_vsz_mb:.1f} MB")
-    print(f"Total Java initial heap memory (Xms, last match used): {total_xms_mb} MB")
-    print(f"Total Java max heap memory (Xmx, last match used): {total_xmx_mb} MB")
+    print(f"Total Java resident memory in use (RSS): {color(f'{total_rss_mb:.1f} MB', '1;36')}")
+    print(f"Total Java virtual memory size (VSZ): {color(f'{total_vsz_mb:.1f} MB', '1')}")
+    print(f"Total Java initial heap memory (Xms, last match used): {color(f'{total_xms_mb} MB', '1')}")
+    print(f"Total Java max heap memory (Xmx, last match used): {color(f'{total_xmx_mb} MB', '1;32')}")
 
 
 if __name__ == "__main__":
