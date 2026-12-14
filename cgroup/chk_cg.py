@@ -134,16 +134,26 @@ def detect_cgv(root: Path) -> str:
     return "unknown"
 
 # ---------------------- Cgroup summary ----------------------
-def read_snapshot_lines(root: Path, source: str) -> List[str]:
+def snapshot_path(root: Path, source: str) -> Optional[Path]:
     try:
         path = (root / source).resolve()
         path.relative_to(root)
-        return path.read_text(encoding="utf-8", errors="ignore").splitlines()
+        return path
     except (OSError, RuntimeError, ValueError) as e:
+        dprint(f"invalid snapshot path {source}: {e}")
+        return None
+
+def read_snapshot_lines(root: Path, source: str) -> List[str]:
+    path = snapshot_path(root, source)
+    if path is None:
+        return []
+    try:
+        return path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError as e:
         dprint(f"failed to read {source}: {e}")
         return []
 
-def report_cgroup_mounts(root: Path) -> None:
+def report_cgroup_mounts(root: Path) -> Tuple[Counter, List[str]]:
     sources = (
         "proc/self/mountinfo",
         "proc/mounts",
@@ -154,29 +164,64 @@ def report_cgroup_mounts(root: Path) -> None:
     )
     for source in sources:
         types = Counter()
+        v1_paths = []
         for line in read_snapshot_lines(root, source):
             if source.endswith("/mountinfo"):
                 before, separator, after = line.partition(" - ")
-                fields = after.split()
-                if separator and len(before.split()) >= 6 and len(fields) >= 3:
-                    types[fields[0]] += 1
+                left, right = before.split(), after.split()
+                if not separator or len(left) < 6 or len(right) < 3:
+                    continue
+                fstype, target = right[0], left[4] if left[3] == "/" else None
             elif source.startswith("proc/"):
                 fields = line.split()
-                if len(fields) == 6 and fields[4].isdecimal() and fields[5].isdecimal():
-                    types[fields[2]] += 1
+                if len(fields) != 6 or not all(field.isdecimal() for field in fields[4:]):
+                    continue
+                target, fstype = fields[1:3]
             else:
-                match = re.match(r"^\S+ on .+? type (\S+) \(", line)
-                if match:
-                    types[match[1]] += 1
+                match = re.match(r"^\S+ on (.+) type (\S+) \(", line)
+                if not match:
+                    continue
+                target, fstype = match.groups()
+            types[fstype] += 1
+            if fstype == "cgroup" and target and target.startswith("/"):
+                path = re.sub(r"\\(040|011|012|134)", lambda m: chr(int(m[1], 8)), target)
+                if path != "/":
+                    v1_paths.append(path.lstrip("/"))
         if types:
             v1, v2 = types["cgroup"], types["cgroup2"]
             print(f"Cgroup mounts: {v1 + v2} (v1: {v1}, v2: {v2}; source: {source})")
-            return
+            return types, v1_paths
     print("Cgroup mounts: unavailable (no usable mount table in snapshot)")
+    return Counter(), []
+
+def v1_captured_counts(root: Path, mount_paths: List[str]) -> Dict[Path, int]:
+    sources = list(mount_paths)
+    if not sources:
+        for base in ("sys/fs/cgroup", "cgroup"):
+            path = snapshot_path(root, base)
+            if path is None or exists(path / "cgroup.controllers") or exists(path / "cgroup.stat"):
+                continue
+            for child in list_dirs(path):
+                if child.name in ("cpu", "cpuacct", "cpu,cpuacct", "cpuacct,cpu", "memory", "pids") or (
+                    child.name != "unified" and exists(child / "tasks")
+                ):
+                    sources.append(str(child.relative_to(root)))
+
+    counts = {}
+    for source in sources:
+        path = snapshot_path(root, source)
+        if path is None or path == root or path in counts:
+            continue
+        # Exclude the hierarchy root and symlinks to other cgroup directories.
+        descendants = sum(1 for _ in os.walk(path)) - 1
+        if descendants >= 0:
+            counts[path] = descendants
+    return counts
 
 def report_cgroup_summary(root: Path) -> None:
     print("== chk_cg: cgroup summary (sosreport mode) ==")
-    report_cgroup_mounts(root)
+    mount_types, v1_paths = report_cgroup_mounts(root)
+    captured = v1_captured_counts(root, v1_paths)
 
     stats = {}
     stats_source = None
@@ -197,12 +242,6 @@ def report_cgroup_summary(root: Path) -> None:
         if stats:
             stats_source = source
             break
-    print(f"Cgroup v2 counters ({stats_source or 'no usable cgroup.stat in snapshot'}):")
-    print(f"  Live cgroups (descendants): {stats.get('nr_descendants', 'unavailable')}")
-    print(f"  Abandoned cgroups (dying descendants): {stats.get('nr_dying_descendants', 'unavailable')}")
-    if "nr_dying_subsys_memory" in stats:
-        print(f"  Dying memory cgroups: {stats['nr_dying_subsys_memory']}")
-
     hierarchies: Dict[int, Tuple[int, List[str]]] = {}
     for line in read_snapshot_lines(root, "proc/cgroups"):
         fields = line.split()
@@ -216,6 +255,22 @@ def report_cgroup_summary(root: Path) -> None:
         if hierarchy_id > 0 and total >= 0:
             _, controllers = hierarchies.setdefault(hierarchy_id, (total, []))
             controllers.append(controller)
+    has_v1 = bool(mount_types["cgroup"] or captured or hierarchies)
+    if stats or mount_types["cgroup2"] or not has_v1:
+        print(f"Cgroup v2 counters ({stats_source or 'no usable cgroup.stat in snapshot'}):")
+        print(f"  Live cgroups (descendants): {stats.get('nr_descendants', 'unavailable')}")
+        print(f"  Abandoned cgroups (dying descendants): {stats.get('nr_dying_descendants', 'unavailable')}")
+        if "nr_dying_subsys_memory" in stats:
+            print(f"  Dying memory cgroups: {stats['nr_dying_subsys_memory']}")
+
+    if has_v1:
+        print("Cgroup v1 live cgroups (descendant directories captured in the snapshot):")
+        if captured:
+            for path, count in sorted(captured.items()):
+                print(f"  {path.relative_to(root)}: {count}")
+        else:
+            print("  unavailable (no hierarchy directories in snapshot)")
+        print("  Abandoned cgroups (dying descendants): unavailable")
     if hierarchies:
         print("Cgroup v1 totals (proc/cgroups, live and dying combined, including hierarchy roots):")
         for hierarchy_id, (total, controllers) in sorted(hierarchies.items()):
