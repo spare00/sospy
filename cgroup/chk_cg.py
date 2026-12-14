@@ -3,7 +3,7 @@
 chk_cg.py - Check for cgroup deviations from defaults inside a sosreport snapshot.
 
 Usage:
-  ./chk_cg.py [-v] [-d] [-u UNIT_PATTERN] [--no-color]
+  ./chk_cg.py [-v] [-d] [-u UNIT_PATTERN] [--no-color] [--summary]
 
 Options:
   -v                 Verbose output (more details)
@@ -13,6 +13,7 @@ Options:
                      for matching entries is printed, incl. *origin of change*.
   --no-color         Disable ANSI coloring (also auto-disables if stdout not TTY
                      or if NO_COLOR is set)
+  --summary          Show snapshot-wide cgroup and mount counts for leak investigation.
 
 Notes:
   - Reads ONLY from the current directory (sosreport root).
@@ -24,6 +25,7 @@ import argparse
 import sys
 import os
 import re
+from collections import Counter
 from pathlib import Path
 from typing import Optional, Tuple, Dict, Any, List
 
@@ -130,6 +132,96 @@ def detect_cgv(root: Path) -> str:
         if any(exists(base / n) for n in ("cpu", "cpuacct", "memory", "pids")):
             return "v1"
     return "unknown"
+
+# ---------------------- Cgroup summary ----------------------
+def read_snapshot_lines(root: Path, source: str) -> List[str]:
+    try:
+        path = (root / source).resolve()
+        path.relative_to(root)
+        return path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except (OSError, RuntimeError, ValueError) as e:
+        dprint(f"failed to read {source}: {e}")
+        return []
+
+def report_cgroup_mounts(root: Path) -> None:
+    sources = (
+        "proc/self/mountinfo",
+        "proc/mounts",
+        "proc/self/mounts",
+        "proc/1/mountinfo",
+        "sos_commands/filesys/mount_-l",
+        "mount",
+    )
+    for source in sources:
+        types = Counter()
+        for line in read_snapshot_lines(root, source):
+            if source.endswith("/mountinfo"):
+                before, separator, after = line.partition(" - ")
+                fields = after.split()
+                if separator and len(before.split()) >= 6 and len(fields) >= 3:
+                    types[fields[0]] += 1
+            elif source.startswith("proc/"):
+                fields = line.split()
+                if len(fields) == 6 and fields[4].isdecimal() and fields[5].isdecimal():
+                    types[fields[2]] += 1
+            else:
+                match = re.match(r"^\S+ on .+? type (\S+) \(", line)
+                if match:
+                    types[match[1]] += 1
+        if types:
+            v1, v2 = types["cgroup"], types["cgroup2"]
+            print(f"Cgroup mounts: {v1 + v2} (v1: {v1}, v2: {v2}; source: {source})")
+            return
+    print("Cgroup mounts: unavailable (no usable mount table in snapshot)")
+
+def report_cgroup_summary(root: Path) -> None:
+    print("== chk_cg: cgroup summary (sosreport mode) ==")
+    report_cgroup_mounts(root)
+
+    stats = {}
+    stats_source = None
+    for base in ("sys/fs/cgroup", "sys/fs/cgroup/unified", "cgroup", "cgroup/unified"):
+        source = f"{base}/cgroup.stat"
+        for line in read_snapshot_lines(root, source):
+            fields = line.split()
+            if len(fields) != 2 or fields[0] not in (
+                "nr_descendants", "nr_dying_descendants", "nr_dying_subsys_memory"
+            ):
+                continue
+            try:
+                count = int(fields[1])
+            except ValueError:
+                continue
+            if count >= 0:
+                stats[fields[0]] = count
+        if stats:
+            stats_source = source
+            break
+    print(f"Cgroup v2 counters ({stats_source or 'no usable cgroup.stat in snapshot'}):")
+    print(f"  Live cgroups (descendants): {stats.get('nr_descendants', 'unavailable')}")
+    print(f"  Abandoned cgroups (dying descendants): {stats.get('nr_dying_descendants', 'unavailable')}")
+    if "nr_dying_subsys_memory" in stats:
+        print(f"  Dying memory cgroups: {stats['nr_dying_subsys_memory']}")
+
+    hierarchies: Dict[int, Tuple[int, List[str]]] = {}
+    for line in read_snapshot_lines(root, "proc/cgroups"):
+        fields = line.split()
+        if len(fields) != 4 or fields[3] != "1":
+            continue
+        controller, hierarchy, count, _ = fields
+        try:
+            hierarchy_id, total = int(hierarchy), int(count)
+        except ValueError:
+            continue
+        if hierarchy_id > 0 and total >= 0:
+            _, controllers = hierarchies.setdefault(hierarchy_id, (total, []))
+            controllers.append(controller)
+    if hierarchies:
+        print("Cgroup v1 totals (proc/cgroups, live and dying combined, including hierarchy roots):")
+        for hierarchy_id, (total, controllers) in sorted(hierarchies.items()):
+            print(f"  Hierarchy {hierarchy_id} ({', '.join(controllers)}): {total}")
+
+    print("Compare counts from the same sources across snapshots for sustained growth.")
 
 # ---------------------- systemd manager defaults ----------------------
 CONF_KEYS = {
@@ -831,12 +923,16 @@ def main():
     ap.add_argument("-d", action="store_true", help="Debug")
     ap.add_argument("-u", metavar="UNIT", help="Filter by substring in unit/slice path")
     ap.add_argument("--no-color", action="store_true", help="Disable colored output")
+    ap.add_argument("--summary", action="store_true", help="Show snapshot-wide cgroup and mount counts")
     ap.add_argument(
         "--subsystem", choices=["cpu", "memory", "pids"], help="Limit output to one subsystem controller"
     )
     args = ap.parse_args()
     VERBOSE, DEBUG, UNIT_FILTER = args.v, args.d, args.u
     SUBSYSTEM_FILTER = args.subsystem
+    if args.summary:
+        report_cgroup_summary(ROOT)
+        return 0
 
     # decide color usage
     USE_COLOR = not args.no_color and sys.stdout.isatty() and (os.environ.get("NO_COLOR") is None)
