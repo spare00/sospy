@@ -196,16 +196,31 @@ def report_cgroup_mounts(root: Path) -> Tuple[Counter, List[str]]:
 
 def v1_captured_counts(root: Path, mount_paths: List[str]) -> Dict[Path, int]:
     sources = list(mount_paths)
-    if not sources:
-        for base in ("sys/fs/cgroup", "cgroup"):
-            path = snapshot_path(root, base)
-            if path is None or exists(path / "cgroup.controllers") or exists(path / "cgroup.stat"):
+    controllers = {
+        "blkio", "cpu", "cpuacct", "cpuset", "devices", "freezer", "hugetlb",
+        "memory", "net_cls", "net_prio", "perf_event", "pids", "rdma",
+    }
+    # Mount metadata can name only some of the hierarchies saved in the archive.
+    for base in ("sys/fs/cgroup", "cgroup"):
+        path = snapshot_path(root, base)
+        if path is None or exists(path / "cgroup.controllers") or exists(path / "cgroup.stat"):
+            continue
+        if exists(path / "tasks"):
+            sources.append(base)
+            continue
+        for child in list_dirs(path):
+            if child.name == "unified":
                 continue
-            for child in list_dirs(path):
-                if child.name in ("cpu", "cpuacct", "cpu,cpuacct", "cpuacct,cpu", "memory", "pids") or (
-                    child.name != "unified" and exists(child / "tasks")
-                ):
-                    sources.append(str(child.relative_to(root)))
+            source = str(child.relative_to(root))
+            hierarchy = snapshot_path(root, source)
+            if hierarchy is None:
+                continue
+            if (
+                set(child.name.split(",")).issubset(controllers)
+                or child.name == "systemd"
+                or exists(hierarchy / "tasks")
+            ):
+                sources.append(source)
 
     counts = {}
     for source in sources:
@@ -264,7 +279,7 @@ def report_cgroup_summary(root: Path) -> None:
             print(f"  Dying memory cgroups: {stats['nr_dying_subsys_memory']}")
 
     if has_v1:
-        print("Cgroup v1 live cgroups (descendant directories captured in the snapshot):")
+        print("Cgroup v1 live cgroups (counted from captured descendant directories):")
         if captured:
             for path, count in sorted(captured.items()):
                 print(f"  {path.relative_to(root)}: {count}")
