@@ -13,7 +13,7 @@ Options:
                      for matching entries is printed, incl. *origin of change*.
   --no-color         Disable ANSI coloring (also auto-disables if stdout not TTY
                      or if NO_COLOR is set)
-  --summary          Show snapshot-wide cgroup and mount counts for leak investigation.
+  --summary          Show cgroup and mount counts, including empty v1 session scopes.
 
 Notes:
   - Reads ONLY from the current directory (sosreport root).
@@ -194,7 +194,9 @@ def report_cgroup_mounts(root: Path) -> Tuple[Counter, List[str]]:
     print("Cgroup mounts: unavailable (no usable mount table in snapshot)")
     return Counter(), []
 
-def v1_captured_counts(root: Path, mount_paths: List[str]) -> Dict[Path, int]:
+def v1_captured_counts(
+    root: Path, mount_paths: List[str]
+) -> Tuple[Dict[Path, int], Dict[Path, Tuple[int, int, int]]]:
     sources = list(mount_paths)
     controllers = {
         "blkio", "cpu", "cpuacct", "cpuset", "devices", "freezer", "hugetlb",
@@ -223,20 +225,47 @@ def v1_captured_counts(root: Path, mount_paths: List[str]) -> Dict[Path, int]:
                 sources.append(source)
 
     counts = {}
+    session_counts = {}
     for source in sources:
         path = snapshot_path(root, source)
         if path is None or path == root or path in counts:
             continue
+        descendants = -1
+        sessions = empty = checked = 0
+        has_pids = "pids" in path.name.split(",")
         # Exclude the hierarchy root and symlinks to other cgroup directories.
-        descendants = sum(1 for _ in os.walk(path)) - 1
+        for directory, _, files in os.walk(path):
+            descendants += 1
+            if descendants == 0:
+                has_pids |= "pids.current" in files
+                continue
+            name = os.path.basename(directory)
+            if not (name.startswith("session-") and name.endswith(".scope")):
+                continue
+            sessions += 1
+            if "pids.current" not in files:
+                continue
+            has_pids = True
+            counter = Path(directory) / "pids.current"
+            if counter.is_symlink() or not counter.is_file():
+                continue
+            try:
+                current = int(read_first_line(counter) or "")
+            except ValueError:
+                continue
+            if current >= 0:
+                checked += 1
+                empty += current == 0
         if descendants >= 0:
             counts[path] = descendants
-    return counts
+            if has_pids:
+                session_counts[path] = (empty, checked, sessions)
+    return counts, session_counts
 
 def report_cgroup_summary(root: Path) -> None:
     print("== chk_cg: cgroup summary (sosreport mode) ==")
     mount_types, v1_paths = report_cgroup_mounts(root)
-    captured = v1_captured_counts(root, v1_paths)
+    captured, session_counts = v1_captured_counts(root, v1_paths)
 
     stats = {}
     stats_source = None
@@ -274,7 +303,7 @@ def report_cgroup_summary(root: Path) -> None:
     if stats or mount_types["cgroup2"] or not has_v1:
         print(f"Cgroup v2 counters ({stats_source or 'no usable cgroup.stat in snapshot'}):")
         print(f"  Live cgroups (descendants): {stats.get('nr_descendants', 'unavailable')}")
-        print(f"  Abandoned cgroups (dying descendants): {stats.get('nr_dying_descendants', 'unavailable')}")
+        print(f"  Dying cgroups (descendants): {stats.get('nr_dying_descendants', 'unavailable')}")
         if "nr_dying_subsys_memory" in stats:
             print(f"  Dying memory cgroups: {stats['nr_dying_subsys_memory']}")
 
@@ -283,9 +312,16 @@ def report_cgroup_summary(root: Path) -> None:
         if captured:
             for path, count in sorted(captured.items()):
                 print(f"  {path.relative_to(root)}: {count}")
+                if path in session_counts:
+                    empty, checked, sessions = session_counts[path]
+                    empty_display = empty if checked or not sessions else "unavailable"
+                    print(
+                        f"    Empty session scopes (pids.current = 0): {empty_display}"
+                        f" ({checked}/{sessions} checked, {sessions - checked} unknown)"
+                    )
         else:
             print("  unavailable (no hierarchy directories in snapshot)")
-        print("  Abandoned cgroups (dying descendants): unavailable")
+        print("  Dying cgroups (descendants): unavailable")
     if hierarchies:
         print("Cgroup v1 totals (proc/cgroups, live and dying combined, including hierarchy roots):")
         for hierarchy_id, (total, controllers) in sorted(hierarchies.items()):
