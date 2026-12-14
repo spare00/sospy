@@ -315,10 +315,10 @@ def report_cgroup_summary(root: Path) -> None:
                 if path in session_counts:
                     empty, checked, sessions = session_counts[path]
                     empty_display = empty if checked or not sessions else "unavailable"
-                    print(
-                        f"    Empty session scopes (pids.current = 0): {empty_display}"
-                        f" ({checked}/{sessions} checked, {sessions - checked} unknown)"
-                    )
+                    message = f"Empty session scopes (pids.current = 0): {empty_display}"
+                    if empty:
+                        message = c_yellow(f"WARNING: {message}")
+                    print(f"    {message} ({checked}/{sessions} checked, {sessions - checked} unknown)")
         else:
             print("  unavailable (no hierarchy directories in snapshot)")
         print("  Dying cgroups (descendants): unavailable")
@@ -1036,12 +1036,11 @@ def main():
     args = ap.parse_args()
     VERBOSE, DEBUG, UNIT_FILTER = args.v, args.d, args.u
     SUBSYSTEM_FILTER = args.subsystem
+    USE_COLOR = not args.no_color and sys.stdout.isatty() and (os.environ.get("NO_COLOR") is None)
+
     if args.summary:
         report_cgroup_summary(ROOT)
         return 0
-
-    # decide color usage
-    USE_COLOR = not args.no_color and sys.stdout.isatty() and (os.environ.get("NO_COLOR") is None)
 
     print("== chk_cg: cgroup change detector (sosreport mode) ==")
     cgv = detect_cgv(ROOT)
