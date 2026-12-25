@@ -153,7 +153,44 @@ def display_slab_usage(event_slabs, unit='G', top_n=10, pagesize_bytes=DEFAULT_P
         )
 
 
-# === RSS + Swap Usage Parser ===
+# === OOM Task Table ===
+
+TASK_ROW_PATTERN = re.compile(
+    r'\[\s*(\d+)\s*]\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(-?\d+)\s+(\S.*)$'
+)
+
+
+def display_pstree(oom_events):
+    for event, lines in oom_events.items():
+        groups = defaultdict(dict)
+        for line in lines:
+            if match := TASK_ROW_PATTERN.search(line):
+                pid = int(match.group(1))
+                tgid = int(match.group(3))
+                groups[tgid][pid] = match.group(9)
+
+        print(f'\nEvent: {event}')
+        if not groups:
+            print('[!] No task table rows found in this event.')
+            continue
+
+        print('Thread groups (parent PIDs unavailable)')
+        for index, (tgid, tasks) in enumerate(sorted(groups.items()), start=1):
+            last_group = index == len(groups)
+            branch = '`-- ' if last_group else '|-- '
+            leader = tasks.pop(tgid, None)
+            if leader is None:
+                print(f'{branch}TGID {tgid} (leader absent from task table)')
+            else:
+                print(f'{branch}{leader}({tgid})')
+
+            indent = '    ' if last_group else '|   '
+            for thread_index, (pid, name) in enumerate(sorted(tasks.items()), start=1):
+                branch = '`-- ' if thread_index == len(tasks) else '|-- '
+                print(f'{indent}{branch}{{{name}}}({pid})')
+
+
+# === RSS + Swap Usage ===
 
 def extract_rss_and_swap_usage(oom_events, group_by="process"):
     """
@@ -161,16 +198,12 @@ def extract_rss_and_swap_usage(oom_events, group_by="process"):
     'uid' aggregates by numeric UID from the OOM dump.
     """
     usage_info = defaultdict(lambda: defaultdict(lambda: {'rss': 0, 'swap': 0, 'count': 0}))
-    usage_pattern = re.compile(
-        r'\[\s*(\d+)]\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(-?\d+)\s+([^\s]+)'
-    )
-
     for event, lines in oom_events.items():
         for line in lines:
-            if match := usage_pattern.search(line):
+            if match := TASK_ROW_PATTERN.search(line):
                 pid = int(match.group(1))
                 uid = int(match.group(2))
-                comm = match.group(9)
+                comm = match.group(9).split(maxsplit=1)[0]
                 if group_by == "command":
                     key = comm
                 elif group_by == "uid":
@@ -273,6 +306,7 @@ def main():
     group.add_argument('-p', '--processes', action='store_true', help='List RSS/swap per process (PID + comm from OOM dump)')
     group.add_argument('-u', '--uids', action='store_true', help='Aggregate RSS/swap by UID from the OOM dump')
     group.add_argument('--slab', action='store_true', help='Show top unreclaimable slab consumers from OOM dump')
+    group.add_argument('--pstree', action='store_true', help='Show a pstree-style view grouped by TGID (parent PIDs unavailable)')
 
     unit_group = parser.add_mutually_exclusive_group()
     unit_group.add_argument('-K', action='store_const', const='K', dest='unit', help='Display memory in KiB')
@@ -299,10 +333,13 @@ def main():
         sys.exit(1)
 
     # Default to per-process (-p) if no dump mode or meminfo is set
-    if not args.meminfo and not args.commands and not args.processes and not args.uids and not args.slab:
+    if not any((args.meminfo, args.commands, args.processes, args.uids, args.slab, args.pstree)):
         args.processes = True
 
-    if args.slab:
+    if args.pstree:
+        display_pstree(parse_oom_log(args.log_file))
+
+    elif args.slab:
         events = parse_oom_log(args.log_file)
         slab_usage = extract_slab_usage(events)
         display_slab_usage(
