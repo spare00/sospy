@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+import argparse
 import os
 import re
 import sys
@@ -7,6 +8,7 @@ import sys
 
 HEAP_RE = re.compile(r"^-Xm([sx])([0-9]+)([kKmMgG]?)$")
 JAVA_RE = re.compile(r"^(java|java\.bin)$", re.IGNORECASE)
+UNIT_SCALES = {"K": 1024, "M": 1, "G": 1 / 1024}
 
 
 def to_mb(flag):
@@ -39,7 +41,7 @@ def is_java_process(command_fields):
     return bool(JAVA_RE.match(executable))
 
 
-def parse_stream(lines):
+def parse_stream(lines, unit_scale=1):
     rows = []
     java_process_count = 0
     java_without_xmx_count = 0
@@ -105,8 +107,8 @@ def parse_stream(lines):
                 fields[5],
                 fields[8],
                 fields[9],
-                f"{rss_mb:.1f}",
-                f"{vsz_mb:.1f}",
+                f"{rss_mb * unit_scale:.1f}",
+                f"{vsz_mb * unit_scale:.1f}",
                 command_fields[0],
                 ",".join(xms_all) if xms_all else "-",
                 ",".join(xmx_all) if xmx_all else "-",
@@ -125,11 +127,26 @@ def parse_stream(lines):
 
 
 def main():
-    if len(sys.argv) > 1 and sys.argv[1] != "-":
-        with open(sys.argv[1], "r", encoding="utf-8") as handle:
-            result = parse_stream(handle)
+    parser = argparse.ArgumentParser(
+        description="Report Java process memory and heap settings from ps aux output."
+    )
+    parser.add_argument(
+        "file", nargs="?", default="-", help="ps aux output file (default: stdin; use - for stdin)"
+    )
+    units = parser.add_mutually_exclusive_group()
+    units.add_argument("-K", dest="unit", action="store_const", const="K", help="Display memory in KB")
+    units.add_argument("-M", dest="unit", action="store_const", const="M", help="Display memory in MB (default)")
+    units.add_argument("-G", dest="unit", action="store_const", const="G", help="Display memory in GB")
+    parser.set_defaults(unit="M")
+    args = parser.parse_args()
+    unit_label = f"{args.unit}B"
+    unit_scale = UNIT_SCALES[args.unit]
+
+    if args.file != "-":
+        with open(args.file, "r", encoding="utf-8") as handle:
+            result = parse_stream(handle, unit_scale)
     else:
-        result = parse_stream(sys.stdin)
+        result = parse_stream(sys.stdin, unit_scale)
 
     (
         rows,
@@ -159,8 +176,8 @@ def main():
         ("RSS", 10, ""),
         ("START", 6, ""),
         ("TIME", 10, ""),
-        ("RSS_MB", 9, "36"),
-        ("VSZ_MB", 9, ""),
+        (f"RSS_{unit_label}", 9, "36"),
+        (f"VSZ_{unit_label}", 9, ""),
         ("COMMAND", 24, ""),
         ("Xms", 24, ""),
         ("Xmx", 24, "32"),
@@ -183,10 +200,14 @@ def main():
         f"Java processes without -Xmx: {color(str(java_without_xmx_count), unset_code)} "
         "(heap max unset; not included in the Xmx total below)"
     )
-    print(f"Total Java resident memory in use (RSS): {color(f'{total_rss_mb:.1f} MB', '1;36')}")
-    print(f"Total Java virtual memory size (VSZ): {color(f'{total_vsz_mb:.1f} MB', '1')}")
-    print(f"Total Java initial heap memory (Xms, last match used): {color(f'{total_xms_mb} MB', '1')}")
-    print(f"Total Java max heap memory (Xmx, last match used): {color(f'{total_xmx_mb} MB', '1;32')}")
+    rss = f"{total_rss_mb * unit_scale:.1f} {unit_label}"
+    vsz = f"{total_vsz_mb * unit_scale:.1f} {unit_label}"
+    xms = f"{total_xms_mb * unit_scale} {unit_label}"
+    xmx = f"{total_xmx_mb * unit_scale} {unit_label}"
+    print(f"Total Java resident memory in use (RSS): {color(rss, '1;36')}")
+    print(f"Total Java virtual memory size (VSZ): {color(vsz, '1')}")
+    print(f"Total Java initial heap memory (Xms, last match used): {color(xms, '1')}")
+    print(f"Total Java max heap memory (Xmx, last match used): {color(xmx, '1;32')}")
 
 
 if __name__ == "__main__":
